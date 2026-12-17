@@ -64,6 +64,8 @@ jobs:
               <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
               <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
               <uses-permission android:name="android.permission.VIBRATE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK"/>
 
               <application android:label="StrictAlarm" android:theme="@style/Theme.AppCompat.Light.NoActionBar">
                   <activity android:name=".MainActivity" android:exported="true">
@@ -76,6 +78,8 @@ jobs:
                       android:launchMode="singleTask" android:showWhenLocked="true"
                       android:turnScreenOn="true"/>
                   <receiver android:name=".AlarmReceiver" android:exported="false"/>
+                  <service android:name=".AlarmService" android:exported="false"
+                      android:foregroundServiceType="mediaPlayback"/>
               </application>
           </manifest>
           EOF
@@ -86,8 +90,10 @@ jobs:
           import android.app.AlarmManager
           import android.app.PendingIntent
           import android.content.Intent
+          import android.net.Uri
           import android.os.Build
           import android.os.Bundle
+          import android.provider.Settings
           import android.widget.*
           import androidx.appcompat.app.AppCompatActivity
           import java.util.Calendar
@@ -99,76 +105,71 @@ jobs:
                       requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
 
                   val picker = TimePicker(this).apply { setIs24HourView(true) }
-                  val button = Button(this).apply {
-                      text = "Pasang Alarm"
-                      setOnClickListener { schedule(picker.hour, picker.minute) }
-                  }
-                  setContentView(LinearLayout(this).apply {
-                      orientation = LinearLayout.VERTICAL
-                      setPadding(48, 48, 48, 48)
-                      addView(picker); addView(button)
+                  fun btn(t: String, a: () -> Unit) =
+                      Button(this).apply { text = t; setOnClickListener { a() } }
+                  setContentView(ScrollView(this).apply {
+                      addView(LinearLayout(context).apply {
+                          orientation = LinearLayout.VERTICAL
+                          setPadding(48, 48, 48, 48)
+                          addView(picker)
+                          addView(btn("Pasang Alarm") {
+                              val cal = Calendar.getInstance().apply {
+                                  set(Calendar.HOUR_OF_DAY, picker.hour); set(Calendar.MINUTE, picker.minute)
+                                  set(Calendar.SECOND, 0)
+                                  if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+                              }
+                              schedule(cal.timeInMillis)
+                          })
+                          addView(btn("Tes alarm 10 detik") { schedule(System.currentTimeMillis() + 10_000) })
+                          addView(btn("Izinkan layar penuh") { openFullScreenSettings() })
+                      })
                   })
               }
 
-              private fun schedule(hour: Int, minute: Int) {
-                  val cal = Calendar.getInstance().apply {
-                      set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute); set(Calendar.SECOND, 0)
-                      if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
-                  }
+              override fun onResume() {
+                  super.onResume()
+                  if (AlarmService.ringing) startActivity(Intent(this, AlarmRingActivity::class.java))
+              }
+
+              private fun schedule(at: Long) {
                   val fire = PendingIntent.getBroadcast(
                       this, 0, Intent(this, AlarmReceiver::class.java), PendingIntent.FLAG_IMMUTABLE)
                   val show = PendingIntent.getActivity(
                       this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
-                  // setAlarmClock tidak butuh izin exact-alarm khusus
                   getSystemService(AlarmManager::class.java)
-                      .setAlarmClock(AlarmManager.AlarmClockInfo(cal.timeInMillis, show), fire)
-                  Toast.makeText(this, "Alarm diset %02d:%02d".format(hour, minute), Toast.LENGTH_SHORT).show()
+                      .setAlarmClock(AlarmManager.AlarmClockInfo(at, show), fire)
+                  Toast.makeText(this, "Alarm diset", Toast.LENGTH_SHORT).show()
+              }
+
+              private fun openFullScreenSettings() {
+                  val i = if (Build.VERSION.SDK_INT >= 34)
+                      Intent(Settings.ACTION_MANAGE_APP_USE_FULL_SCREEN_INTENT, Uri.parse("package:$packageName"))
+                  else Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                      .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                  try { startActivity(i) } catch (e: Exception) {
+                      Toast.makeText(this, "Pengaturan tidak bisa dibuka", Toast.LENGTH_LONG).show()
+                  }
               }
           }
           EOF
           cat > app/src/main/java/com/example/strictalarm/AlarmReceiver.kt <<'EOF'
           package com.example.strictalarm
 
-          import android.app.NotificationChannel
-          import android.app.NotificationManager
-          import android.app.PendingIntent
           import android.content.BroadcastReceiver
           import android.content.Context
           import android.content.Intent
-          import androidx.core.app.NotificationCompat
+          import androidx.core.content.ContextCompat
 
           class AlarmReceiver : BroadcastReceiver() {
               override fun onReceive(context: Context, intent: Intent) {
-                  val nm = context.getSystemService(NotificationManager::class.java)
-                  nm.createNotificationChannel(
-                      NotificationChannel("alarm", "Alarm", NotificationManager.IMPORTANCE_HIGH)
-                          .apply { setSound(null, null) }) // suara diputar oleh activity
-                  val pi = PendingIntent.getActivity(
-                      context, 0,
-                      Intent(context, AlarmRingActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
-                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
-                  val n = NotificationCompat.Builder(context, "alarm")
-                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
-                      .setContentTitle("Alarm!")
-                      .setContentText("Verifikasi untuk mematikan")
-                      .setCategory(NotificationCompat.CATEGORY_ALARM)
-                      .setPriority(NotificationCompat.PRIORITY_MAX)
-                      .setFullScreenIntent(pi, true)
-                      .setContentIntent(pi)
-                      .setOngoing(true)
-                      .build()
-                  nm.notify(1, n)
+                  ContextCompat.startForegroundService(context, Intent(context, AlarmService::class.java))
               }
           }
           EOF
           cat > app/src/main/java/com/example/strictalarm/AlarmRingActivity.kt <<'EOF'
           package com.example.strictalarm
 
-          import android.app.NotificationManager
           import android.content.Intent
-          import android.media.AudioAttributes
-          import android.media.MediaPlayer
-          import android.media.RingtoneManager
           import android.os.Bundle
           import android.speech.RecognizerIntent
           import android.widget.*
@@ -181,7 +182,6 @@ jobs:
           import androidx.core.content.ContextCompat
 
           class AlarmRingActivity : AppCompatActivity() {
-              private var player: MediaPlayer? = null
               private val phrase = "saya sudah bangun"   // ganti sesuai selera
 
               private val voice = registerForActivityResult(
@@ -196,14 +196,6 @@ jobs:
                   super.onCreate(savedInstanceState)
                   setShowWhenLocked(true); setTurnScreenOn(true)
                   onBackPressedDispatcher.addCallback(this) { /* back diblokir */ }
-
-                  player = MediaPlayer().apply {
-                      setAudioAttributes(AudioAttributes.Builder()
-                          .setUsage(AudioAttributes.USAGE_ALARM).build())
-                      setDataSource(this@AlarmRingActivity,
-                          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
-                      isLooping = true; prepare(); start()
-                  }
 
                   val faceBtn = Button(this).apply {
                       text = "Matikan dengan Wajah"; setOnClickListener { verifyFace() } }
@@ -241,13 +233,72 @@ jobs:
               }
 
               private fun stopAlarm() {
-                  player?.stop(); player?.release(); player = null
-                  getSystemService(NotificationManager::class.java).cancel(1)
+                  stopService(Intent(this, AlarmService::class.java))
                   finish()
               }
 
-              override fun onDestroy() { player?.release(); super.onDestroy() }
               private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+          }
+          EOF
+          cat > app/src/main/java/com/example/strictalarm/AlarmService.kt <<'EOF'
+          package com.example.strictalarm
+
+          import android.app.*
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.media.AudioAttributes
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.os.Build
+          import android.os.IBinder
+          import androidx.core.app.NotificationCompat
+
+          class AlarmService : Service() {
+              companion object { @Volatile var ringing = false }
+              private var player: MediaPlayer? = null
+
+              override fun onBind(intent: Intent?): IBinder? = null
+
+              override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+                  val nm = getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("alarm", "Alarm", NotificationManager.IMPORTANCE_HIGH)
+                          .apply { setSound(null, null) })
+                  val ring = Intent(this, AlarmRingActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  val pi = PendingIntent.getActivity(this, 0, ring,
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val n = NotificationCompat.Builder(this, "alarm")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("Alarm!")
+                      .setContentText("Ketuk untuk verifikasi dan mematikan")
+                      .setCategory(NotificationCompat.CATEGORY_ALARM)
+                      .setPriority(NotificationCompat.PRIORITY_MAX)
+                      .setFullScreenIntent(pi, true)
+                      .setContentIntent(pi)
+                      .setOngoing(true)
+                      .build()
+                  if (Build.VERSION.SDK_INT >= 29)
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PLAYBACK)
+                  else startForeground(1, n)
+
+                  if (player == null) {
+                      player = MediaPlayer().apply {
+                          setAudioAttributes(AudioAttributes.Builder()
+                              .setUsage(AudioAttributes.USAGE_ALARM).build())
+                          setDataSource(this@AlarmService,
+                              RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
+                          isLooping = true; prepare(); start()
+                      }
+                  }
+                  ringing = true
+                  try { startActivity(ring) } catch (e: Exception) { }
+                  return START_STICKY
+              }
+
+              override fun onDestroy() {
+                  player?.release(); player = null; ringing = false
+                  super.onDestroy()
+              }
           }
           EOF
 
