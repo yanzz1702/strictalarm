@@ -1,0 +1,259 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.7"
+      - name: Generate project
+        run: |
+          mkdir -p app/src/main/java/com/example/strictalarm
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          rootProject.name = "StrictAlarm"
+          include(":app")
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
+          EOF
+          cat > app/build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.strictalarm"
+              compileSdk = 34
+              defaultConfig {
+                  applicationId = "com.example.strictalarm"
+                  minSdk = 27
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          dependencies {
+              implementation("androidx.appcompat:appcompat:1.7.0")
+              implementation("androidx.biometric:biometric:1.1.0")
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.USE_FULL_SCREEN_INTENT"/>
+              <uses-permission android:name="android.permission.VIBRATE"/>
+
+              <application android:label="StrictAlarm" android:theme="@style/Theme.AppCompat.Light.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <activity android:name=".AlarmRingActivity" android:exported="false"
+                      android:launchMode="singleTask" android:showWhenLocked="true"
+                      android:turnScreenOn="true"/>
+                  <receiver android:name=".AlarmReceiver" android:exported="false"/>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/example/strictalarm/MainActivity.kt <<'EOF'
+          package com.example.strictalarm
+
+          import android.Manifest
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.content.Intent
+          import android.os.Build
+          import android.os.Bundle
+          import android.widget.*
+          import androidx.appcompat.app.AppCompatActivity
+          import java.util.Calendar
+
+          class MainActivity : AppCompatActivity() {
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  if (Build.VERSION.SDK_INT >= 33)
+                      requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 0)
+
+                  val picker = TimePicker(this).apply { setIs24HourView(true) }
+                  val button = Button(this).apply {
+                      text = "Pasang Alarm"
+                      setOnClickListener { schedule(picker.hour, picker.minute) }
+                  }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(48, 48, 48, 48)
+                      addView(picker); addView(button)
+                  })
+              }
+
+              private fun schedule(hour: Int, minute: Int) {
+                  val cal = Calendar.getInstance().apply {
+                      set(Calendar.HOUR_OF_DAY, hour); set(Calendar.MINUTE, minute); set(Calendar.SECOND, 0)
+                      if (timeInMillis <= System.currentTimeMillis()) add(Calendar.DAY_OF_YEAR, 1)
+                  }
+                  val fire = PendingIntent.getBroadcast(
+                      this, 0, Intent(this, AlarmReceiver::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  val show = PendingIntent.getActivity(
+                      this, 1, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE)
+                  // setAlarmClock tidak butuh izin exact-alarm khusus
+                  getSystemService(AlarmManager::class.java)
+                      .setAlarmClock(AlarmManager.AlarmClockInfo(cal.timeInMillis, show), fire)
+                  Toast.makeText(this, "Alarm diset %02d:%02d".format(hour, minute), Toast.LENGTH_SHORT).show()
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/strictalarm/AlarmReceiver.kt <<'EOF'
+          package com.example.strictalarm
+
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import androidx.core.app.NotificationCompat
+
+          class AlarmReceiver : BroadcastReceiver() {
+              override fun onReceive(context: Context, intent: Intent) {
+                  val nm = context.getSystemService(NotificationManager::class.java)
+                  nm.createNotificationChannel(
+                      NotificationChannel("alarm", "Alarm", NotificationManager.IMPORTANCE_HIGH)
+                          .apply { setSound(null, null) }) // suara diputar oleh activity
+                  val pi = PendingIntent.getActivity(
+                      context, 0,
+                      Intent(context, AlarmRingActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
+                      PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                  val n = NotificationCompat.Builder(context, "alarm")
+                      .setSmallIcon(android.R.drawable.ic_lock_idle_alarm)
+                      .setContentTitle("Alarm!")
+                      .setContentText("Verifikasi untuk mematikan")
+                      .setCategory(NotificationCompat.CATEGORY_ALARM)
+                      .setPriority(NotificationCompat.PRIORITY_MAX)
+                      .setFullScreenIntent(pi, true)
+                      .setContentIntent(pi)
+                      .setOngoing(true)
+                      .build()
+                  nm.notify(1, n)
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/example/strictalarm/AlarmRingActivity.kt <<'EOF'
+          package com.example.strictalarm
+
+          import android.app.NotificationManager
+          import android.content.Intent
+          import android.media.AudioAttributes
+          import android.media.MediaPlayer
+          import android.media.RingtoneManager
+          import android.os.Bundle
+          import android.speech.RecognizerIntent
+          import android.widget.*
+          import androidx.activity.addCallback
+          import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.appcompat.app.AppCompatActivity
+          import androidx.biometric.BiometricManager
+          import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
+          import androidx.biometric.BiometricPrompt
+          import androidx.core.content.ContextCompat
+
+          class AlarmRingActivity : AppCompatActivity() {
+              private var player: MediaPlayer? = null
+              private val phrase = "saya sudah bangun"   // ganti sesuai selera
+
+              private val voice = registerForActivityResult(
+                  ActivityResultContracts.StartActivityForResult()) { r ->
+                  val said = r.data?.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS)
+                      ?.joinToString(" ")?.lowercase() ?: ""
+                  if (said.contains(phrase)) stopAlarm()
+                  else toast("Kalimat salah, coba lagi")
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  setShowWhenLocked(true); setTurnScreenOn(true)
+                  onBackPressedDispatcher.addCallback(this) { /* back diblokir */ }
+
+                  player = MediaPlayer().apply {
+                      setAudioAttributes(AudioAttributes.Builder()
+                          .setUsage(AudioAttributes.USAGE_ALARM).build())
+                      setDataSource(this@AlarmRingActivity,
+                          RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM))
+                      isLooping = true; prepare(); start()
+                  }
+
+                  val faceBtn = Button(this).apply {
+                      text = "Matikan dengan Wajah"; setOnClickListener { verifyFace() } }
+                  val voiceBtn = Button(this).apply {
+                      text = "Matikan dengan Suara"; setOnClickListener { listen() } }
+                  setContentView(LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL; setPadding(48, 200, 48, 48)
+                      addView(TextView(context).apply { text = "BANGUN!"; textSize = 36f })
+                      addView(TextView(context).apply { text = "Ucapkan: \"$phrase\"" })
+                      addView(faceBtn); addView(voiceBtn)
+                  })
+              }
+
+              private fun verifyFace() {
+                  if (BiometricManager.from(this).canAuthenticate(BIOMETRIC_STRONG)
+                      != BiometricManager.BIOMETRIC_SUCCESS) {
+                      toast("Biometrik kuat tidak tersedia, pakai suara"); return
+                  }
+                  val info = BiometricPrompt.PromptInfo.Builder()
+                      .setTitle("Verifikasi untuk mematikan alarm")
+                      .setAllowedAuthenticators(BIOMETRIC_STRONG)
+                      .setNegativeButtonText("Batal").build()
+                  BiometricPrompt(this, ContextCompat.getMainExecutor(this),
+                      object : BiometricPrompt.AuthenticationCallback() {
+                          override fun onAuthenticationSucceeded(
+                              result: BiometricPrompt.AuthenticationResult) = stopAlarm()
+                      }).authenticate(info)
+              }
+
+              private fun listen() {
+                  voice.launch(Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "id-ID")
+                  })
+              }
+
+              private fun stopAlarm() {
+                  player?.stop(); player?.release(); player = null
+                  getSystemService(NotificationManager::class.java).cancel(1)
+                  finish()
+              }
+
+              override fun onDestroy() { player?.release(); super.onDestroy() }
+              private fun toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
+          }
+          EOF
+
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: StrictAlarm-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
